@@ -1,0 +1,6 @@
+{
+  "name": "Aether Osiris",
+  "description": "Global meteorological radar, multi-model NWP atmospheric engine, and real-time OSINT reconnaissance platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
