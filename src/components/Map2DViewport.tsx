@@ -6,6 +6,7 @@ import type {
   InteractionToolMode,
   OsintBundle,
   OsintLayerId,
+  RadarCrossfadeState,
   RadarResponse,
   SelectedEntity,
   UnitPreferences,
@@ -38,6 +39,7 @@ interface Map2DViewportProps {
   basemap: BasemapProviderId;
   weatherGrid: WeatherGridResponse | null;
   radar: RadarResponse | null;
+  radarTransition?: RadarCrossfadeState | null;
   activeLayer: WeatherLayerId;
   weatherOpacity: number;
   showWindParticles: boolean;
@@ -77,6 +79,7 @@ export default function Map2DViewport({
   basemap,
   weatherGrid,
   radar,
+  radarTransition = null,
   activeLayer,
   weatherOpacity,
   showWindParticles,
@@ -119,6 +122,7 @@ export default function Map2DViewport({
     basemap,
     weatherGrid,
     radar,
+    radarTransition,
     activeLayer,
     weatherOpacity,
     showWindParticles,
@@ -145,6 +149,7 @@ export default function Map2DViewport({
     basemap,
     weatherGrid,
     radar,
+    radarTransition,
     activeLayer,
     weatherOpacity,
     showWindParticles,
@@ -596,7 +601,7 @@ export default function Map2DViewport({
         ctx.restore();
       }
 
-      // 7. Real RainViewer Radar or NASA MODIS IR Satellite Tiles Overlay
+      // 7. Real RainViewer Radar (Smooth Cross-Fade) or NASA MODIS IR Satellite Tiles Overlay
       const showLiveRadarTiles = p.activeLayer === 'radar' && p.radar?.frames.length;
       const showSatIrTiles = p.activeLayer === 'satellite' || p.activeLayer === 'clouds';
       if (showLiveRadarTiles || showSatIrTiles) {
@@ -607,30 +612,67 @@ export default function Map2DViewport({
         const botLat = Math.max(-84, v.centerLat - (h / 2 / worldHeight) * 180);
         const otyMin = Math.max(0, Math.floor(latToMercatorY(topLat) * on));
         const otyMax = Math.min(on - 1, Math.floor(latToMercatorY(botLat) * on));
-        const latestRadarPath = p.radar?.frames[p.radar.frames.length - 1]?.path;
 
-        ctx.save();
-        ctx.globalAlpha = showLiveRadarTiles ? 0.8 : Math.min(0.75, p.weatherOpacity + 0.12);
-        for (const offset of wrapOffsets) {
-          const baseX = originX + offset;
-          if (baseX > w || baseX + worldWidth < 0) continue;
-          for (let tx = 0; tx < on; tx++) {
-            const x0 = baseX + (tx / on) * worldWidth;
-            const x1 = baseX + ((tx + 1) / on) * worldWidth;
-            if (x1 < 0 || x0 > w) continue;
-            for (let ty = otyMin; ty <= otyMax; ty++) {
-              const url =
-                showLiveRadarTiles && latestRadarPath
-                  ? `/api/tiles/rainviewer/${oz}/${tx}/${ty}?path=${encodeURIComponent(latestRadarPath)}`
-                  : `/api/tiles/nasa_clouds_ir/${oz}/${tx}/${ty}`;
-              const img = getCachedTileSync(url);
-              if (img) {
-                drawMercatorTileToEquirect(ctx, img, oz, tx, ty, baseX, originY, worldWidth, worldHeight, 8);
+        const drawRadarFramePass = (framePath: string, alpha: number, drawFrame: boolean) => {
+          ctx.save();
+          ctx.globalAlpha = alpha;
+          for (const offset of wrapOffsets) {
+            const baseX = originX + offset;
+            if (baseX > w || baseX + worldWidth < 0) continue;
+            for (let tx = 0; tx < on; tx++) {
+              const x0 = baseX + (tx / on) * worldWidth;
+              const x1 = baseX + ((tx + 1) / on) * worldWidth;
+              if (x1 < 0 || x0 > w) continue;
+              for (let ty = otyMin; ty <= otyMax; ty++) {
+                const url = `/api/tiles/rainviewer/${oz}/${tx}/${ty}?path=${encodeURIComponent(framePath)}`;
+                const img = getCachedTileSync(url);
+                if (drawFrame && img) {
+                  drawMercatorTileToEquirect(ctx, img, oz, tx, ty, baseX, originY, worldWidth, worldHeight, 8);
+                }
               }
             }
           }
+          ctx.restore();
+        };
+
+        if (showLiveRadarTiles) {
+          const frameAPath = p.radarTransition?.frameA.path ?? p.radar?.frames[p.radar.frames.length - 1]?.path;
+          const frameBPath = p.radarTransition?.frameB.path ?? frameAPath;
+          const blend = p.radarTransition ? Math.max(0, Math.min(1, p.radarTransition.blend)) : 0;
+          const hasPair = Boolean(frameAPath && frameBPath && frameBPath !== frameAPath);
+
+          if (frameAPath) {
+            const alphaA = hasPair ? 0.82 * (1 - blend) : 0.82;
+            if (alphaA > 0.005) {
+              drawRadarFramePass(frameAPath, alphaA, true);
+            }
+          }
+          if (hasPair && frameBPath) {
+            const alphaB = 0.82 * blend;
+            // Always trigger getCachedTileSync for frameB to pre-warm tiles at current zoom before fade peaks
+            drawRadarFramePass(frameBPath, alphaB, alphaB > 0.005);
+          }
+        } else {
+          ctx.save();
+          ctx.globalAlpha = Math.min(0.75, p.weatherOpacity + 0.12);
+          for (const offset of wrapOffsets) {
+            const baseX = originX + offset;
+            if (baseX > w || baseX + worldWidth < 0) continue;
+            for (let tx = 0; tx < on; tx++) {
+              const x0 = baseX + (tx / on) * worldWidth;
+              const x1 = baseX + ((tx + 1) / on) * worldWidth;
+              if (x1 < 0 || x0 > w) continue;
+              for (let ty = otyMin; ty <= otyMax; ty++) {
+                const url = `/api/tiles/nasa_clouds_ir/${oz}/${tx}/${ty}`;
+                const img = getCachedTileSync(url);
+                if (img) {
+                  drawMercatorTileToEquirect(ctx, img, oz, tx, ty, baseX, originY, worldWidth, worldHeight, 8);
+                }
+              }
+            }
+          }
+          ctx.restore();
         }
-        ctx.restore();
       }
 
       // 8. 2D Animated Fluid Wind Particles

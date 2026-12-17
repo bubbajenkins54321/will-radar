@@ -149,6 +149,14 @@ export interface RadarResponse {
   meta: FeedMeta;
 }
 
+export interface RadarCrossfadeState {
+  frameA: RadarFrame;
+  frameB: RadarFrame;
+  blend: number;
+  activeIndex: number;
+  totalFrames: number;
+}
+
 export interface FlightEntity {
   kind: 'flight';
   id: string;

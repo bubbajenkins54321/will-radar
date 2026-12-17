@@ -69,6 +69,7 @@ import type {
   NwpModelId,
   OsintBundle,
   OsintLayerId,
+  RadarCrossfadeState,
   RadarResponse,
   ReconExecutionResult,
   ReconToolId,
@@ -88,6 +89,7 @@ import {
   type SmolLoadProgress,
 } from './utils/arthurBrain.ts';
 import { playArthurWhistle, speakArthurText } from './utils/arthurVoice.ts';
+import { prefetchRainViewerFrameTiles } from './utils/globeTextureBuilder.ts';
 import { haversineKm, initialBearingDeg } from './utils/weatherMath.ts';
 
 interface GeocodeHit {
@@ -251,6 +253,8 @@ export default function App() {
   const [weatherGrid, setWeatherGrid] = useState<WeatherGridResponse | null>(null);
   const [weatherLoading, setWeatherLoading] = useState<boolean>(false);
   const [radar, setRadar] = useState<RadarResponse | null>(null);
+  const [radarPosition, setRadarPosition] = useState<number>(0);
+  const radarInitializedRef = useRef<boolean>(false);
 
   // Streamlined Floating Popovers (Collapsed by default so 3D satellite globe breathes)
   const [layersExpanded, setLayersExpanded] = useState<boolean>(false);
@@ -466,7 +470,19 @@ export default function App() {
         fetch('/api/radar/frames').then((r) => r.json()),
       ]);
       if (osintRes?.flights) setOsint(osintRes as OsintBundle);
-      if (radarRes?.frames) setRadar(radarRes as RadarResponse);
+      if (radarRes?.frames) {
+        const nextRadar = radarRes as RadarResponse;
+        setRadar(nextRadar);
+        const count = nextRadar.frames.length;
+        if (count > 0) {
+          if (!radarInitializedRef.current) {
+            radarInitializedRef.current = true;
+            setRadarPosition(count - 1);
+          } else {
+            setRadarPosition((prev) => Math.max(0, Math.min(count - 1, prev)));
+          }
+        }
+      }
     } catch {
       // keep existing state
     } finally {
@@ -483,14 +499,93 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [refreshOsint, workspace.refreshIntervalSec]);
 
-  // Timeline playback loop
+  const isRadarMode = activeLayer === 'radar' && Boolean(radar?.frames.length);
+
+  const radarTransition = useMemo<RadarCrossfadeState | null>(() => {
+    if (!isRadarMode || !radar?.frames.length) return null;
+    const frames = radar.frames;
+    const totalFrames = frames.length;
+    const clamped = Math.max(0, Math.min(totalFrames - 1, radarPosition));
+    const idxA = Math.floor(clamped);
+    const idxB = Math.min(totalFrames - 1, idxA + 1);
+    const blend = idxA === idxB ? 0 : clamped - idxA;
+    const activeIndex = Math.round(clamped);
+    return {
+      frameA: frames[idxA],
+      frameB: frames[idxB],
+      blend,
+      activeIndex,
+      totalFrames,
+    };
+  }, [isRadarMode, radar, radarPosition]);
+
+  // Pre-warm upcoming RainViewer radar composite tiles ahead of cross-fade
+  useEffect(() => {
+    if (!isRadarMode || !radar?.frames.length) return;
+    const frames = radar.frames;
+    const baseIdx = Math.floor(Math.max(0, Math.min(frames.length - 1, radarPosition)));
+    prefetchRainViewerFrameTiles(frames[baseIdx]?.path, 2);
+    prefetchRainViewerFrameTiles(frames[(baseIdx + 1) % frames.length]?.path, 2);
+    prefetchRainViewerFrameTiles(frames[(baseIdx + 2) % frames.length]?.path, 2);
+  }, [isRadarMode, radar, Math.floor(radarPosition)]);
+
+  // Timeline playback loop (smooth rAF cross-fade in Radar mode, 3h NWP steps otherwise)
   useEffect(() => {
     if (!isTimelinePlaying) return;
+
+    if (isRadarMode && radar?.frames.length && radar.frames.length > 1) {
+      const maxIdx = radar.frames.length - 1;
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (prefersReducedMotion) {
+        const id = window.setInterval(() => {
+          setRadarPosition((prev) => {
+            const next = Math.round(prev) + 1;
+            return next > maxIdx ? 0 : next;
+          });
+        }, 1100);
+        return () => window.clearInterval(id);
+      }
+
+      let rafId = 0;
+      let lastTime = performance.now();
+      let dwellRemainingMs = 0;
+      const framesPerSecond = 0.78;
+
+      const step = (now: number) => {
+        const dtMs = Math.min(100, Math.max(0, now - lastTime));
+        lastTime = now;
+
+        if (dwellRemainingMs > 0) {
+          dwellRemainingMs -= dtMs;
+          if (dwellRemainingMs <= 0) {
+            setRadarPosition(0);
+          }
+        } else {
+          setRadarPosition((prev) => {
+            const next = prev + (dtMs / 1000) * framesPerSecond;
+            if (next >= maxIdx) {
+              dwellRemainingMs = 650;
+              return maxIdx;
+            }
+            return next;
+          });
+        }
+
+        rafId = window.requestAnimationFrame(step);
+      };
+
+      rafId = window.requestAnimationFrame(step);
+      return () => window.cancelAnimationFrame(rafId);
+    }
+
     const id = window.setInterval(() => {
       setHourOffset((prev) => (prev >= 120 ? 0 : prev + 3));
     }, 1500);
     return () => window.clearInterval(id);
-  }, [isTimelinePlaying]);
+  }, [isTimelinePlaying, isRadarMode, radar]);
 
   // Track user pointer/keyboard activity for Arthur idle clock
   useEffect(() => {
@@ -527,9 +622,17 @@ export default function App() {
       if (!workspace.hotkeysEnabled) return;
 
       if (e.key === 'ArrowRight') {
-        setHourOffset((h) => Math.min(120, h + 3));
+        if (isRadarMode && radar?.frames.length) {
+          setRadarPosition((p) => Math.min(radar.frames.length - 1, Math.round(p) + 1));
+        } else {
+          setHourOffset((h) => Math.min(120, h + 3));
+        }
       } else if (e.key === 'ArrowLeft') {
-        setHourOffset((h) => Math.max(0, h - 3));
+        if (isRadarMode && radar?.frames.length) {
+          setRadarPosition((p) => Math.max(0, Math.round(p) - 1));
+        } else {
+          setHourOffset((h) => Math.max(0, h - 3));
+        }
       } else if (e.key.toLowerCase() === 'j') {
         setArthurExpanded((v) => !v);
       } else if (e.key === ',') {
@@ -540,7 +643,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [bumpActivity, workspace.hotkeysEnabled]);
+  }, [bumpActivity, workspace.hotkeysEnabled, isRadarMode, radar]);
 
   const activeTimestamp = useMemo(() => {
     if (weatherGrid?.timestamp) return weatherGrid.timestamp;
@@ -1376,6 +1479,7 @@ export default function App() {
             basemap={basemap}
             weatherGrid={weatherGrid}
             radar={radar}
+            radarTransition={radarTransition}
             activeLayer={activeLayer}
             weatherOpacity={weatherOpacity}
             showWindParticles={showWindParticles}
@@ -1399,12 +1503,14 @@ export default function App() {
               setProbeCoords({ lat: ent.lat, lon: ent.lon });
             }}
             onCameraMove={setCameraTarget}
+            onWebglUnavailable={() => setViewMode('2d')}
           />
         ) : (
           <Map2DViewport
             basemap={basemap}
             weatherGrid={weatherGrid}
             radar={radar}
+            radarTransition={radarTransition}
             activeLayer={activeLayer}
             weatherOpacity={weatherOpacity}
             showWindParticles={showWindParticles}
@@ -2005,12 +2111,28 @@ export default function App() {
             </div>
           </div>
 
-          {/* Bottom-Center: Ventusky Forecast Timeline Scrubber */}
+          {/* Bottom-Center: Ventusky Forecast / RainViewer Radar Cross-Fade Timeline Scrubber */}
           <div className="pointer-events-auto hud-surface rounded-xl px-3 py-2 flex items-center gap-3 flex-1 max-w-2xl mx-auto w-full">
             <button
               type="button"
-              onClick={() => setIsTimelinePlaying((p) => !p)}
-              aria-label={isTimelinePlaying ? 'Pause forecast animation' : 'Play forecast animation'}
+              onClick={() => {
+                if (!isTimelinePlaying && isRadarMode && radar?.frames.length) {
+                  const maxIdx = radar.frames.length - 1;
+                  if (radarPosition >= maxIdx - 0.05) {
+                    setRadarPosition(0);
+                  }
+                }
+                setIsTimelinePlaying((p) => !p);
+              }}
+              aria-label={
+                isTimelinePlaying
+                  ? isRadarMode
+                    ? 'Pause radar composite animation'
+                    : 'Pause forecast animation'
+                  : isRadarMode
+                    ? 'Play radar composite animation'
+                    : 'Play forecast animation'
+              }
               className="w-8 h-8 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 flex items-center justify-center shrink-0 transition-colors"
             >
               {isTimelinePlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
@@ -2018,40 +2140,88 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setHourOffset((h) => Math.max(0, h - 3))}
-              aria-label="Previous forecast step"
+              onClick={() => {
+                if (isRadarMode && radar?.frames.length) {
+                  setRadarPosition((p) => Math.max(0, Math.round(p) - 1));
+                } else {
+                  setHourOffset((h) => Math.max(0, h - 3));
+                }
+              }}
+              aria-label={isRadarMode ? 'Previous radar composite frame' : 'Previous forecast step'}
               className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-[#102219] shrink-0"
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
 
             <div className="flex-1 min-w-0">
-              <div className="flex items-center justify-between text-[11px] mb-1">
-                <span className="font-mono-tabular text-emerald-300 font-medium">
-                  +{hourOffset}h · {new Date(activeTimestamp).toUTCString().slice(0, 22)} UTC
-                </span>
-                <span className="text-slate-400 hidden sm:inline">
-                  {activeLayer === 'radar' && radar?.frames.length
-                    ? `Radar Composite (${radar.frames.length} frames)`
-                    : `${weatherGrid?.meta.status === 'live' ? '● Live NWP' : '▲ Synoptic Baseline'}`}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={120}
-                step={3}
-                value={hourOffset}
-                onChange={(e) => setHourOffset(Number(e.target.value))}
-                aria-label="Forecast hour scrubber"
-                className="w-full accent-emerald-500 h-1.5 bg-[#0C1912] rounded-lg cursor-pointer"
-              />
+              {isRadarMode && radarTransition && radar?.frames.length ? (
+                <>
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="font-mono-tabular text-emerald-300 font-medium">
+                      Frame {radarTransition.activeIndex + 1}/{radarTransition.totalFrames} ·{' '}
+                      {new Date(
+                        (radarTransition.blend >= 0.5
+                          ? radarTransition.frameB.time
+                          : radarTransition.frameA.time) * 1000,
+                      )
+                        .toUTCString()
+                        .slice(0, 22)}{' '}
+                      UTC
+                    </span>
+                    <span className="font-mono-tabular text-slate-400 hidden sm:inline">
+                      {(radarTransition.blend >= 0.5
+                        ? radarTransition.frameB.type
+                        : radarTransition.frameA.type) === 'nowcast'
+                        ? 'Nowcast'
+                        : 'Historical'}{' '}
+                      · Cross-Fade {Math.round(radarTransition.blend * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(1, radar.frames.length - 1)}
+                    step={0.05}
+                    value={Math.min(radar.frames.length - 1, radarPosition)}
+                    onChange={(e) => setRadarPosition(Number(e.target.value))}
+                    aria-label="Radar composite frame scrubber"
+                    className="w-full accent-emerald-500 h-1.5 bg-[#0C1912] rounded-lg cursor-pointer"
+                  />
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between text-[11px] mb-1">
+                    <span className="font-mono-tabular text-emerald-300 font-medium">
+                      +{hourOffset}h · {new Date(activeTimestamp).toUTCString().slice(0, 22)} UTC
+                    </span>
+                    <span className="text-slate-400 hidden sm:inline">
+                      {weatherGrid?.meta.status === 'live' ? '● Live NWP' : '▲ Synoptic Baseline'}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={120}
+                    step={3}
+                    value={hourOffset}
+                    onChange={(e) => setHourOffset(Number(e.target.value))}
+                    aria-label="Forecast hour scrubber"
+                    className="w-full accent-emerald-500 h-1.5 bg-[#0C1912] rounded-lg cursor-pointer"
+                  />
+                </>
+              )}
             </div>
 
             <button
               type="button"
-              onClick={() => setHourOffset((h) => Math.min(120, h + 3))}
-              aria-label="Next forecast step"
+              onClick={() => {
+                if (isRadarMode && radar?.frames.length) {
+                  setRadarPosition((p) => Math.min(radar.frames.length - 1, Math.round(p) + 1));
+                } else {
+                  setHourOffset((h) => Math.min(120, h + 3));
+                }
+              }}
+              aria-label={isRadarMode ? 'Next radar composite frame' : 'Next forecast step'}
               className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-[#102219] shrink-0"
             >
               <ChevronRight className="w-4 h-4" />

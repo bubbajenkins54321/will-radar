@@ -8,6 +8,7 @@ import type {
   InteractionToolMode,
   OsintBundle,
   OsintLayerId,
+  RadarCrossfadeState,
   RadarResponse,
   SelectedEntity,
   WeatherGridResponse,
@@ -31,6 +32,7 @@ interface Globe3DViewportProps {
   basemap: BasemapProviderId;
   weatherGrid: WeatherGridResponse | null;
   radar: RadarResponse | null;
+  radarTransition?: RadarCrossfadeState | null;
   activeLayer: WeatherLayerId;
   weatherOpacity: number;
   showWindParticles: boolean;
@@ -51,6 +53,7 @@ interface Globe3DViewportProps {
   onSelectLocation: (lat: number, lon: number) => void;
   onSelectEntity: (entity: SelectedEntity) => void;
   onCameraMove: (target: CameraTarget) => void;
+  onWebglUnavailable?: () => void;
 }
 
 const _vA = new THREE.Vector3();
@@ -82,15 +85,11 @@ function vec3ToLatLon(v: THREE.Vector3): { lat: number; lon: number } {
   return { lat, lon };
 }
 
-function detectSoftwareGl(): boolean {
+function isSoftwareGlContext(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
   try {
-    const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    if (!gl) return true;
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
     const gpu = String(gl.getParameter(param) || '');
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
     return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
   } catch {
     return true;
@@ -101,6 +100,7 @@ export default function Globe3DViewport({
   basemap,
   weatherGrid,
   radar,
+  radarTransition = null,
   activeLayer,
   weatherOpacity,
   showWindParticles,
@@ -121,14 +121,17 @@ export default function Globe3DViewport({
   onSelectLocation,
   onSelectEntity,
   onCameraMove,
+  onWebglUnavailable,
 }: Globe3DViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
 
   const propsRef = useRef({
     basemap,
     weatherGrid,
     radar,
+    radarTransition,
     activeLayer,
     weatherOpacity,
     showWindParticles,
@@ -148,11 +151,13 @@ export default function Globe3DViewport({
     onSelectLocation,
     onSelectEntity,
     onCameraMove,
+    onWebglUnavailable,
   });
   propsRef.current = {
     basemap,
     weatherGrid,
     radar,
+    radarTransition,
     activeLayer,
     weatherOpacity,
     showWindParticles,
@@ -172,6 +177,7 @@ export default function Globe3DViewport({
     onSelectLocation,
     onSelectEntity,
     onCameraMove,
+    onWebglUnavailable,
   };
 
   const baseTexRef = useRef<{ canvas: HTMLCanvasElement; tex: THREE.CanvasTexture } | null>(null);
@@ -180,11 +186,26 @@ export default function Globe3DViewport({
     tex: THREE.CanvasTexture;
     mat: THREE.MeshBasicMaterial;
   } | null>(null);
-  const satOverlayTexRef = useRef<{
+  const satOverlayARef = useRef<{
     canvas: HTMLCanvasElement;
     tex: THREE.CanvasTexture;
+    mat: THREE.MeshBasicMaterial;
     mesh: THREE.Mesh;
   } | null>(null);
+  const satOverlayBRef = useRef<{
+    mat: THREE.MeshBasicMaterial;
+    mesh: THREE.Mesh;
+  } | null>(null);
+  const radarFrameCacheRef = useRef<
+    Map<
+      string,
+      {
+        canvas: HTMLCanvasElement;
+        tex: THREE.CanvasTexture;
+        ctrl: AbortController;
+      }
+    >
+  >(new Map());
   const osintGroupRef = useRef<THREE.Group | null>(null);
   const pickTargetsRef = useRef<Array<{ mesh: THREE.Object3D; entity: SelectedEntity }>>([]);
   const windLinesRef = useRef<THREE.LineSegments | null>(null);
@@ -264,31 +285,128 @@ export default function Globe3DViewport({
     entry.tex.needsUpdate = true;
   }, [weatherGrid, activeLayer, weatherOpacity, showIsobars, showTerminator, timestamp]);
 
-  // Paint real NASA MODIS IR cloud / RainViewer radar satellite layer on dedicated sphere
+  // Bind NASA MODIS IR cloud or cached RainViewer radar composite textures to overlay spheres
+  const frameAPath = radarTransition?.frameA.path ?? radar?.frames[radar.frames.length - 1]?.path;
+  const frameBPath = radarTransition?.frameB.path ?? frameAPath;
+
   useEffect(() => {
-    const entry = satOverlayTexRef.current;
-    if (!entry) return;
+    const entryA = satOverlayARef.current;
+    const entryB = satOverlayBRef.current;
+    if (!entryA || !entryB) return;
+
     const isSat = activeLayer === 'satellite' || activeLayer === 'clouds';
     const isRadar = activeLayer === 'radar' && Boolean(radar?.frames.length);
+
     if (!isSat && !isRadar) {
-      entry.mesh.visible = false;
+      entryA.mesh.visible = false;
+      entryB.mesh.visible = false;
       return;
     }
 
-    entry.mesh.visible = true;
-    const ctrl = new AbortController();
-    const latestPath = radar?.frames[radar.frames.length - 1]?.path;
-    paintSatelliteOverlayToCanvas(
-      entry.canvas,
-      isRadar ? 'radar' : 'satellite',
-      latestPath,
-      () => {
-        entry.tex.needsUpdate = true;
-      },
-      ctrl.signal,
-    );
-    return () => ctrl.abort();
-  }, [activeLayer, radar]);
+    if (isSat) {
+      entryB.mesh.visible = false;
+      entryB.mat.map = null;
+      if (entryA.mat.map !== entryA.tex) {
+        entryA.mat.map = entryA.tex;
+        entryA.mat.needsUpdate = true;
+      }
+      entryA.mat.opacity = 1;
+      entryA.mesh.visible = true;
+
+      const ctrl = new AbortController();
+      paintSatelliteOverlayToCanvas(
+        entryA.canvas,
+        'satellite',
+        undefined,
+        () => {
+          entryA.tex.needsUpdate = true;
+        },
+        ctrl.signal,
+      );
+      return () => ctrl.abort();
+    }
+
+    const cache = radarFrameCacheRef.current;
+    const getOrBuildRadarTexture = (path: string | undefined): THREE.CanvasTexture | null => {
+      if (!path) return null;
+      const existing = cache.get(path);
+      if (existing) return existing.tex;
+
+      // Bound cache size so long sessions never leak GPU textures
+      if (cache.size >= 16) {
+        for (const [key, item] of cache.entries()) {
+          if (key !== frameAPath && key !== frameBPath) {
+            item.ctrl.abort();
+            item.tex.dispose();
+            cache.delete(key);
+            break;
+          }
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 1024;
+      canvas.height = 512;
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      const ctrl = new AbortController();
+      cache.set(path, { canvas, tex, ctrl });
+
+      void paintSatelliteOverlayToCanvas(
+        canvas,
+        'radar',
+        path,
+        () => {
+          tex.needsUpdate = true;
+        },
+        ctrl.signal,
+      );
+      return tex;
+    };
+
+    const texA = getOrBuildRadarTexture(frameAPath);
+    const texB = frameBPath && frameBPath !== frameAPath ? getOrBuildRadarTexture(frameBPath) : null;
+
+    if (texA && entryA.mat.map !== texA) {
+      entryA.mat.map = texA;
+      entryA.mat.needsUpdate = true;
+    }
+    if (entryB.mat.map !== texB) {
+      entryB.mat.map = texB;
+      entryB.mat.needsUpdate = true;
+    }
+  }, [activeLayer, radar, frameAPath, frameBPath]);
+
+  // 60 FPS GPU alpha cross-fade updates (opacity float only — zero canvas repaints)
+  const radarBlend = radarTransition?.blend ?? 0;
+  useEffect(() => {
+    const entryA = satOverlayARef.current;
+    const entryB = satOverlayBRef.current;
+    if (!entryA || !entryB) return;
+
+    const isSat = activeLayer === 'satellite' || activeLayer === 'clouds';
+    const isRadar = activeLayer === 'radar' && Boolean(radar?.frames.length);
+
+    if (isSat) {
+      entryA.mesh.visible = true;
+      entryA.mat.opacity = 1;
+      entryB.mesh.visible = false;
+      return;
+    }
+
+    if (!isRadar) {
+      entryA.mesh.visible = false;
+      entryB.mesh.visible = false;
+      return;
+    }
+
+    const blend = Math.max(0, Math.min(1, radarBlend));
+    const hasPair = Boolean(frameAPath && frameBPath && frameBPath !== frameAPath);
+    entryA.mesh.visible = true;
+    entryA.mat.opacity = hasPair ? 1 - blend : 1;
+    entryB.mesh.visible = hasPair && blend > 0.002;
+    entryB.mat.opacity = hasPair ? blend : 0;
+  }, [activeLayer, radar, frameAPath, frameBPath, radarBlend]);
 
   useEffect(() => {
     if (windLinesRef.current) {
@@ -304,7 +422,15 @@ export default function Globe3DViewport({
     while (group.children.length > 0) {
       const child = group.children[0];
       group.remove(child);
-      if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
+      if (child instanceof THREE.InstancedMesh) {
+        child.geometry.dispose();
+        if (Array.isArray(child.material)) {
+          child.material.forEach((m) => m.dispose());
+        } else {
+          child.material.dispose();
+        }
+        child.dispose();
+      } else if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
         child.geometry.dispose();
         if (Array.isArray(child.material)) {
           child.material.forEach((m) => m.dispose());
@@ -478,9 +604,49 @@ export default function Globe3DViewport({
     const container = mountRef.current;
     if (!container) return;
 
-    const isSoftwareGl = detectSoftwareGl();
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
+
+    const glCanvas = document.createElement('canvas');
+    const contextAttrs: WebGLContextAttributes = {
+      antialias: true,
+      alpha: false,
+      powerPreference: 'default',
+      failIfMajorPerformanceCaveat: false,
+    };
+    const glCtx =
+      (glCanvas.getContext('webgl2', contextAttrs) as WebGL2RenderingContext | null) ||
+      (glCanvas.getContext('webgl', contextAttrs) as WebGLRenderingContext | null);
+
+    if (!glCtx || glCtx.isContextLost()) {
+      setWebglUnavailable(true);
+      propsRef.current.onWebglUnavailable?.();
+      return;
+    }
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        canvas: glCanvas,
+        context: glCtx,
+        antialias: true,
+        powerPreference: 'default',
+      });
+    } catch {
+      setWebglUnavailable(true);
+      propsRef.current.onWebglUnavailable?.();
+      return;
+    }
+
+    const initialGl = renderer.getContext();
+    if (!initialGl || initialGl.isContextLost()) {
+      renderer.dispose();
+      setWebglUnavailable(true);
+      propsRef.current.onWebglUnavailable?.();
+      return;
+    }
+
+    const isSoftwareGl = isSoftwareGlContext(initialGl);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x020305);
@@ -489,10 +655,6 @@ export default function Globe3DViewport({
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
     latLonToVec3(cameraTarget.lat, cameraTarget.lon, 2.75, camera.position);
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
@@ -500,9 +662,15 @@ export default function Globe3DViewport({
     renderer.setSize(width, height);
     container.appendChild(renderer.domElement);
 
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmremGenerator.dispose();
+    let envRT: THREE.WebGLRenderTarget | null = null;
+    if (!initialGl.isContextLost()) {
+      const roomEnv = new RoomEnvironment();
+      const pmremGenerator = new THREE.PMREMGenerator(renderer);
+      envRT = pmremGenerator.fromScene(roomEnv, 0.04);
+      scene.environment = envRT.texture;
+      pmremGenerator.dispose();
+      roomEnv.dispose();
+    }
 
     const hemi = new THREE.HemisphereLight(0xd1fae5, 0x050907, 1.35);
     scene.add(hemi);
@@ -537,11 +705,13 @@ export default function Globe3DViewport({
     const globeGroup = new THREE.Group();
     scene.add(globeGroup);
 
-    // 1. 4K Satellite / OSM / Topographic Base Earth Sphere + Topographic Bump Relief
-    const baseCanvas = createBaseEarthCanvas(4096, 2048);
+    // 1. Satellite / OSM / Topographic Base Earth Sphere + Topographic Bump Relief
+    const maxTexSize = renderer.capabilities.maxTextureSize || 2048;
+    const baseWidth = isSoftwareGl || maxTexSize < 4096 ? 2048 : 4096;
+    const baseCanvas = createBaseEarthCanvas(baseWidth, baseWidth / 2);
     const baseTexture = new THREE.CanvasTexture(baseCanvas);
     baseTexture.colorSpace = THREE.SRGBColorSpace;
-    baseTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    baseTexture.anisotropy = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
     baseTexRef.current = { canvas: baseCanvas, tex: baseTexture };
 
     const bumpCanvas = document.createElement('canvas');
@@ -607,22 +777,42 @@ export default function Globe3DViewport({
     weatherTexRef.current = { canvas: weatherCanvas, tex: weatherTex, mat: weatherMat };
     globeGroup.add(new THREE.Mesh(weatherGeo, weatherMat));
 
-    // 3. Dedicated Real Satellite Cloud IR / Live RainViewer Radar Overlay Sphere
+    // 3. Dedicated Real Satellite Cloud IR / Dual-Pass RainViewer Radar Cross-Fade Spheres
     const satOverlayCanvas = document.createElement('canvas');
     satOverlayCanvas.width = 1024;
     satOverlayCanvas.height = 512;
     const satOverlayTex = new THREE.CanvasTexture(satOverlayCanvas);
     satOverlayTex.colorSpace = THREE.SRGBColorSpace;
-    const satOverlayGeo = new THREE.SphereGeometry(1.0085, 80, 52);
-    const satOverlayMat = new THREE.MeshBasicMaterial({
+    const satOverlayAGeo = new THREE.SphereGeometry(1.0085, 80, 52);
+    const satOverlayAMat = new THREE.MeshBasicMaterial({
       map: satOverlayTex,
       transparent: true,
       depthWrite: false,
     });
-    const satOverlayMesh = new THREE.Mesh(satOverlayGeo, satOverlayMat);
-    satOverlayMesh.visible = false;
-    satOverlayTexRef.current = { canvas: satOverlayCanvas, tex: satOverlayTex, mesh: satOverlayMesh };
-    globeGroup.add(satOverlayMesh);
+    const satOverlayAMesh = new THREE.Mesh(satOverlayAGeo, satOverlayAMat);
+    satOverlayAMesh.visible = false;
+    satOverlayARef.current = {
+      canvas: satOverlayCanvas,
+      tex: satOverlayTex,
+      mat: satOverlayAMat,
+      mesh: satOverlayAMesh,
+    };
+    globeGroup.add(satOverlayAMesh);
+
+    const satOverlayBGeo = new THREE.SphereGeometry(1.0095, 80, 52);
+    const satOverlayBMat = new THREE.MeshBasicMaterial({
+      map: null,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    const satOverlayBMesh = new THREE.Mesh(satOverlayBGeo, satOverlayBMat);
+    satOverlayBMesh.visible = false;
+    satOverlayBRef.current = {
+      mat: satOverlayBMat,
+      mesh: satOverlayBMesh,
+    };
+    globeGroup.add(satOverlayBMesh);
 
     // 4. Atmospheric Fresnel Rim Glow
     const atmosGeo = new THREE.SphereGeometry(1.055, 48, 32);
@@ -641,7 +831,8 @@ export default function Globe3DViewport({
       fragmentShader: `
         varying vec3 vNormal;
         void main() {
-          float intensity = pow(0.62 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 3.2);
+          float ndot = clamp(0.62 - dot(normalize(vNormal), vec3(0.0, 0.0, 1.0)), 0.0, 1.0);
+          float intensity = pow(ndot, 3.2);
           gl_FragColor = vec4(0.06, 0.72, 0.48, 0.34) * intensity;
         }
       `,
@@ -692,7 +883,9 @@ export default function Globe3DViewport({
     globeGroup.add(osintGroup);
     osintGroupRef.current = osintGroup;
 
-    if (!isSoftwareGl) {
+    let contextIsLost = renderer.getContext().isContextLost();
+
+    if (!isSoftwareGl && !contextIsLost) {
       renderer.compile(scene, camera);
     }
 
@@ -740,10 +933,19 @@ export default function Globe3DViewport({
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      contextIsLost = true;
       setContextLost(true);
     };
     const onContextRestored = () => {
+      contextIsLost = false;
       setContextLost(false);
+      baseTexture.needsUpdate = true;
+      bumpTex.needsUpdate = true;
+      weatherTex.needsUpdate = true;
+      satOverlayTex.needsUpdate = true;
+      for (const item of radarFrameCacheRef.current.values()) {
+        item.tex.needsUpdate = true;
+      }
     };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
@@ -765,6 +967,10 @@ export default function Globe3DViewport({
 
     const afterDraw = (cb: () => void) => {
       const gl = renderer.getContext() as WebGL2RenderingContext;
+      if (disposed || contextIsLost || gl.isContextLost()) {
+        frameId = window.setTimeout(cb, 250);
+        return;
+      }
       const sync = gl.fenceSync ? gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0) : null;
       gl.flush();
       if (!sync) {
@@ -772,7 +978,17 @@ export default function Globe3DViewport({
         return;
       }
       const poll = () => {
-        if (disposed) return;
+        if (disposed || contextIsLost || gl.isContextLost()) {
+          try {
+            gl.deleteSync(sync);
+          } catch {
+            // ignore on lost context
+          }
+          if (!disposed) {
+            frameId = window.setTimeout(cb, 250);
+          }
+          return;
+        }
         const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
         if (state === gl.UNSIGNALED) {
           frameId = window.setTimeout(poll, 5);
@@ -786,6 +1002,11 @@ export default function Globe3DViewport({
 
     const tick = (timestamp?: number) => {
       if (disposed) return;
+      const gl = renderer.getContext();
+      if (contextIsLost || gl.isContextLost()) {
+        frameId = window.setTimeout(() => tick(), 250);
+        return;
+      }
       timer.update(timestamp);
       const delta = Math.min(0.1, timer.getDelta());
 
@@ -875,16 +1096,52 @@ export default function Globe3DViewport({
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       timer.dispose();
       controls.dispose();
+      while (osintGroup.children.length > 0) {
+        const child = osintGroup.children[0];
+        osintGroup.remove(child);
+        if (child instanceof THREE.InstancedMesh) {
+          child.geometry.dispose();
+          if (Array.isArray(child.material)) {
+            child.material.forEach((m) => m.dispose());
+          } else {
+            child.material.dispose();
+          }
+          child.dispose();
+        } else if (child instanceof THREE.Mesh || child instanceof THREE.Line) {
+          child.geometry.dispose();
+          if (Array.isArray(child.material)) {
+            child.material.forEach((m) => m.dispose());
+          } else {
+            child.material.dispose();
+          }
+        }
+      }
+      pickTargetsRef.current = [];
+      baseTexRef.current = null;
+      weatherTexRef.current = null;
+      satOverlayARef.current = null;
+      satOverlayBRef.current = null;
+      osintGroupRef.current = null;
+      windLinesRef.current = null;
+
+      envRT?.dispose();
       baseTexture.dispose();
       bumpTex.dispose();
       weatherTex.dispose();
       satOverlayTex.dispose();
+      for (const item of radarFrameCacheRef.current.values()) {
+        item.ctrl.abort();
+        item.tex.dispose();
+      }
+      radarFrameCacheRef.current.clear();
       earthGeo.dispose();
       earthMat.dispose();
       weatherGeo.dispose();
       weatherMat.dispose();
-      satOverlayGeo.dispose();
-      satOverlayMat.dispose();
+      satOverlayAGeo.dispose();
+      satOverlayAMat.dispose();
+      satOverlayBGeo.dispose();
+      satOverlayBMat.dispose();
       atmosGeo.dispose();
       atmosMat.dispose();
       starGeo.dispose();
@@ -901,9 +1158,22 @@ export default function Globe3DViewport({
   return (
     <div className="relative w-full h-full bg-[#020305]">
       <div ref={mountRef} className="w-full h-full cursor-crosshair" />
-      {contextLost && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#020305]/95 text-emerald-300 text-sm">
-          Restoring 3D WebGL Earth renderer...
+      {(contextLost || webglUnavailable) && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[#020305]/95 text-emerald-300 text-sm px-6 text-center">
+          <p>
+            {webglUnavailable
+              ? '3D WebGL context was blocked by the browser session.'
+              : 'Restoring 3D WebGL Earth renderer...'}
+          </p>
+          {onWebglUnavailable && (
+            <button
+              type="button"
+              onClick={onWebglUnavailable}
+              className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold transition-colors"
+            >
+              Switch to 2D Map Engine
+            </button>
+          )}
         </div>
       )}
     </div>

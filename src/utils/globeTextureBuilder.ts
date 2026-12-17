@@ -329,3 +329,21 @@ export async function paintSatelliteOverlayToCanvas(
   await runWithConcurrency(tasks, 8);
   if (!signal.aborted) onUpdate();
 }
+
+export function prefetchRainViewerFrameTiles(radarFramePath: string | undefined, z = 2): void {
+  if (!radarFramePath || typeof Image === 'undefined') return;
+  const n = 1 << z;
+  const tasks: Array<() => Promise<HTMLImageElement | null>> = [];
+  for (let tx = 0; tx < n; tx++) {
+    for (let ty = 0; ty < n; ty++) {
+      const url = `/api/tiles/rainviewer/${z}/${tx}/${ty}?path=${encodeURIComponent(radarFramePath)}`;
+      if (!CLIENT_TILE_CACHE.has(url)) {
+        tasks.push(() => loadTileImageAsync(url));
+      }
+    }
+  }
+  if (tasks.length > 0) {
+    void runWithConcurrency(tasks, 6);
+  }
+}
+
